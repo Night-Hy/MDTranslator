@@ -2417,7 +2417,7 @@ class Renderer {
     }
 }
 
-//! ----- 9. 门面 + windows.MDT -----
+//! ----- 9. 门面 -----
 function parseMarkdown(markdown) {
     return BlockParser.parse(BlockLexer.tokenize(markdown));
 }
@@ -2545,7 +2545,7 @@ Object.assign(MDT, {
     },
 });
 
-//HACK 临时导出: 仅用于前几节的单元自测, 第 7 节会统一整理
+//NOTE 暂时使用这个调用模式
 MDT.TokenType = TokenType;
 MDT.InlineTokenType = InlineTokenType;
 MDT.Util = Util;
