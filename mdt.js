@@ -35,14 +35,14 @@ const MAX_NESTING = 100;
 const ASCII_PUNCT = /[\u0021-\u002F\u003A-\u0040\u005B-\u0060\u007B-\u007E]/;
 const UNICODE_PUNCT = /\p{P}/u;
 
-const NAMED_ENTITIES = {
+const NAMED_ENTITIES = Object.assign(Object.create(null), {
     amp: '&',
     lt: '<',
     gt: '>',
     quot: '"',
     apos: "'",
     nbsp: '\u00A0',
-};
+});
 
 class Util {
     static isPunct(ch) {
@@ -222,6 +222,34 @@ class Util {
 
     static normalizeLabel(text) {
         return String(text).trim().replace(/\s+/g, ' ').toLowerCase();
+    }
+
+    static registerEntity(name, value) {
+        const entityName = String(name == null ? '' : name);
+
+        if (!/^[A-Za-z][A-Za-z0-9]{1,31}$/.test(entityName)) {
+            throw new Error('实体名必须是字母开头的 2~32 位字母数字: ' + JSON.stringify(name));
+        }
+
+        const text = String(value == null ? '' : value);
+        if (text === '') throw new Error('实体值不能为空');
+
+        NAMED_ENTITIES[entityName] = text;
+        return Util;
+    }
+
+    static registerEntities(map) {
+        const source = map || {};
+
+        for (const key of Object.keys(source)) {
+            Util.registerEntity(key, source[key]);
+        }
+
+        return Util;
+    }
+
+    static getEntities() {
+        return Object.assign({}, NAMED_ENTITIES);
     }
 }
 
@@ -2001,11 +2029,11 @@ class BlockParser {
 
                 const self = this;
                 const header = token.header.map(function (cell) {
-                    return self._parseInlines(cell, null);
+                    return self._parseInlines(cell, self.refs);
                 });
                 const rows = token.rows.map(function (row) {
                     return row.map(function (cell) {
-                        return self._parseInlines(cell, null);
+                        return self._parseInlines(cell, self.refs);
                     });
                 });
 
@@ -2057,6 +2085,9 @@ const DEFAULT_OPTIONS = {
     wrapDocument: true,
     softbreak: '\n',
     hardbreak: '<br />\n',
+    headingId: false, // false | true | function (text, depth, index) => string
+    linkTarget: '',
+    imageLoading: '',
     tags: {
         document: 'div',
         paragraph: 'p',
@@ -2089,6 +2120,10 @@ const DEFAULT_OPTIONS = {
         th: 'mdt-th',
         td: 'mdt-td',
         alignPrefix: 'mdt-align-',
+        toc: 'mdt-toc',
+        tocList: 'mdt-toc-list',
+        tocItem: 'mdt-toc-item',
+        tocLink: 'mdt-toc-link',
     },
 };
 
@@ -2099,6 +2134,7 @@ class Renderer {
         this.options = merged;
         this.classes = merged.classes;
         this.tags = merged.tags;
+        this.headingCount = 0;
     }
 
     //# 配置与工具
@@ -2109,6 +2145,9 @@ class Renderer {
             wrapDocument: o.wrapDocument !== undefined ? o.wrapDocument : DEFAULT_OPTIONS.wrapDocument,
             softbreak: o.softbreak !== undefined ? o.softbreak : DEFAULT_OPTIONS.softbreak,
             hardbreak: o.hardbreak !== undefined ? o.hardbreak : DEFAULT_OPTIONS.hardbreak,
+            headingId: o.headingId !== undefined ? o.headingId : DEFAULT_OPTIONS.headingId,
+            linkTarget: o.linkTarget !== undefined ? o.linkTarget : DEFAULT_OPTIONS.linkTarget,
+            imageLoading: o.imageLoading !== undefined ? o.imageLoading : DEFAULT_OPTIONS.imageLoading,
             tags: Object.assign({}, DEFAULT_OPTIONS.tags, o.tags),
             classes: Object.assign({}, DEFAULT_OPTIONS.classes, o.classes),
         };
@@ -2126,7 +2165,7 @@ class Renderer {
         const m = /^([a-z][a-z0-9+.-]*):/.exec(probe);
 
         if (m !== null && SAFE_SCHEMES.indexOf(m[1]) === -1) return null;
-        return raw;
+        return Renderer.encodeUrl(raw);
     }
 
     static classAttr(classes) {
@@ -2155,6 +2194,50 @@ class Renderer {
         return out;
     }
 
+    static encodeUrl(url) {
+        const raw = String(url == null ? '' : url);
+        let out = '';
+
+        for (let i = 0; i < raw.length;) {
+            const cp = raw.codePointAt(i);
+            const ch = String.fromCodePoint(cp);
+            i += ch.length;
+
+            if (ch === '%') {
+                const hex = raw.slice(i, i + 2);
+                out += /^[0-9A-Fa-f]{2}$/.test(hex) ? '%' : '%25';
+                continue;
+            }
+
+            if (/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=]/.test(ch)) {
+                out += ch;
+            } else {
+                out += encodeURIComponent(ch);
+            }
+        }
+
+        return out;
+    }
+
+    static headingIdFor(text, depth, index, option) {
+        if (!option) return '';
+
+        if (typeof option === 'function') {
+            return String(option(text, depth, index) || '');
+        }
+
+        return 'MDT_heading-' + index;
+    }
+
+    //# 实例方法
+    _headingId(text, depth) {
+        const option = this.options.headingId;
+        if (!option) return '';
+
+        this.headingCount += 1;
+        return Renderer.headingIdFor(text, depth, this.headingCount, option);
+    }
+
     //# 入口
     render(ast) {
         if (!ast || ast.type !== 'document') {
@@ -2165,6 +2248,7 @@ class Renderer {
     }
 
     renderDocument(node) {
+        this.headingCount = 0;
         const blocks = [];
 
         for (const child of node.children) {
@@ -2224,17 +2308,19 @@ class Renderer {
 
             case 'link': {
                 const href = Renderer.sanitizeUrl(node.dest);
-
                 if (href === null) {
                     console.warn('MDT renderer: 不安全的链接协议已降级为文本 ->' + node.dest);
                     return this.renderInlines(node.children);
                 }
 
+                const external = /^https?:\/\//i.test(href);
+                const target = external && this.options.linkTarget ?
+                    ' target="' + Renderer.escapeHtml(this.options.linkTarget) + '" rel="noopener noreferrer"' : '';
                 const title = node.title ? ' title="' + Renderer.escapeHtml(node.title) + '"' : '';
 
                 return '<a' + Renderer.classAttr([cls.link]) +
-                    ' href="' + Renderer.escapeHtml(node.dest) + '"' +
-                    title + '>' + this.renderInlines(node.children) + '</a>';
+                    ' href="' + Renderer.escapeHtml(href) + '"' + target + title + '>' +
+                    this.renderInlines(node.children) + '</a>';
             }
 
             case 'image': {
@@ -2246,11 +2332,13 @@ class Renderer {
                 }
 
                 const title = node.title ? ' title="' + Renderer.escapeHtml(node.title) + '"' : '';
+                const loading = this.options.imageLoading ?
+                    ' loading="' + Renderer.escapeHtml(this.options.imageLoading) + '"' : '';
 
                 return '<img' + Renderer.classAttr([cls.image]) +
-                    ' src="' + Renderer.escapeHtml(node.dest) + '"' +
+                    ' src="' + Renderer.escapeHtml(src) + '"' +
                     ' alt="' + Renderer.escapeHtml(Renderer.plainText(node.children)) + '"' +
-                    title + ' />'
+                    title + loading + ' />';
             }
 
             default:
@@ -2321,10 +2409,12 @@ class Renderer {
             case 'heading': {
                 const depth = Math.min(6, Math.max(1, node.depth));
                 const tag = 'h' + depth;
+                const text = Renderer.plainText(node.children);
+                const id = this._headingId(text, depth);
+                const idAttr = id ? ' id="' + Renderer.escapeHtml(id) + '"' : '';
 
-                return '<' + tag + Renderer.classAttr([cls.heading + depth]) + '>' +
-                    this.renderInlines(node.children) +
-                    '</' + tag + '>';
+                return '<' + tag + idAttr + Renderer.classAttr([cls.heading + depth]) + '>' +
+                    this.renderInlines(node.children) + '</' + tag + '>';
             }
 
             case 'paragraph':
@@ -2417,7 +2507,7 @@ class Renderer {
     }
 }
 
-//! ----- 9. 门面 -----
+//! ----- 9. 门面 + windows.MDT -----
 function parseMarkdown(markdown) {
     return BlockParser.parse(BlockLexer.tokenize(markdown));
 }
@@ -2437,10 +2527,87 @@ function toHTML(markdown, overrides) {
 function walk(node, visit) {
     visit(node);
 
-    const children = node.children;
-    if (Array.isArray(children)) {
-        for (const child of children) walk(child, visit);
+    if (Array.isArray(node.children)) {
+        for (const child of node.children) walk(child, visit);
     }
+
+    if (Array.isArray(node.header)) {
+        for (const cell of node.header) walkInlines(cell, visit);
+    }
+
+    if (Array.isArray(node.rows)) {
+        for (const row of node.rows) {
+            for (const cell of row) walkInlines(cell, visit);
+        }
+    }
+}
+
+function walkInlines(nodes, visit) {
+    for (const node of nodes) walk(node, visit);
+}
+
+function collectHeadings(node, out) {
+    if (node.type === 'heading') out.push(node);
+
+    if (Array.isArray(node.children)) {
+        for (const child of node.children) collectHeadings(child, out);
+    }
+}
+
+function toc(ast, options) {
+    const opts = options || {};
+    const headings = [];
+    collectHeadings(ast, headings);
+
+    const root = { children: [] };
+    const stack = [{ depth: 0, node: root }];
+
+    for (let i = 0; i < headings.length; i += 1) {
+        const node = headings[i];
+        const depth = Math.min(6, Math.max(1, node.depth));
+        const text = Renderer.plainText(node.children);
+        const id = Renderer.headingIdFor(text, depth, i + 1, opts.headingId);
+
+        while (stack.length > 1 && stack[stack.length - 1].depth >= depth) stack.pop();
+
+        const item = { depth: depth, text: text, id: id, children: [] };
+        stack[stack.length - 1].node.children.push(item);
+        stack.push({ depth: depth, node: item });
+    }
+
+    return root.children;
+}
+
+function tocHTML(ast, options) {
+    const opts = options || {};
+    const cls = Renderer.mergeOptions(opts).classes;
+    const tree = toc(ast, opts);
+
+    function renderList(items) {
+        const lis = [];
+
+        for (const item of items) {
+            const label = item.id
+                ? '<a' + Renderer.classAttr([cls.tocLink]) +
+                ' href="#' + Renderer.escapeHtml(item.id) + '">' +
+                Renderer.escapeHtml(item.text) + '</a>'
+                : '<span' + Renderer.classAttr([cls.tocLink]) + '>' +
+                Renderer.escapeHtml(item.text) + '</span>';
+
+            let li = '<li' + Renderer.classAttr([cls.tocItem]) + '>' + label;
+
+            if (item.children.length > 0) li += '\n' + renderList(item.children);
+
+            li += '</li>';
+            lis.push(li);
+        }
+
+        return '<ul' + Renderer.classAttr([cls.tocList]) + '>\n' + lis.join('\n') + '\n</ul>';
+    }
+
+    if (tree.length === 0) return '<nav' + Renderer.classAttr([cls.toc]) + '></nav>';
+
+    return '<nav' + Renderer.classAttr([cls.toc]) + '>\n' + renderList(tree) + '\n</nav>';
 }
 
 function summarizeToken(token) {
@@ -2479,8 +2646,8 @@ function summarizeToken(token) {
     }
 }
 
-Object.assign(MDT, {
-    version: '1.0.0',
+Object.assign(globalThis.MDT, {
+    version: '1.1.0',
 
     TokenType: TokenType,
     InlineTokenType: InlineTokenType,
@@ -2499,6 +2666,12 @@ Object.assign(MDT, {
     toHTML: toHTML,
     normalizeLabel: Util.normalizeLabel,
     walk: walk,
+
+    registerEntity: Util.registerEntity,
+    registerEntities: Util.registerEntities,
+    getEntities: Util.getEntities,
+    toc: toc,
+    tocHTML: tocHTML,
 
     renderer: {
         render: renderAst,
@@ -2545,16 +2718,11 @@ Object.assign(MDT, {
     },
 });
 
-//NOTE 暂时使用这个调用模式
-MDT.TokenType = TokenType;
-MDT.InlineTokenType = InlineTokenType;
-MDT.Util = Util;
-MDT.InlineLexer = InlineLexer;
-MDT.InlineParser = InlineParser;
-MDT.BlockLexer = BlockLexer;
-MDT.BlockParser = BlockParser;
-MDT.Renderer = Renderer;
+// 导出: CommonJS / AMD; 浏览器已通过 globalThis.MDT 暴露
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = globalThis.MDT;
+}
 
-/**
- * NOTE 计划后续支持 LaTeX ?
- */
+if (typeof define === 'function' && define.amd) {
+    define(function () { return globalThis.MDT; });
+}
