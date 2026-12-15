@@ -15,6 +15,8 @@ const TokenType = Object.freeze({
     TABLE: 'table',
     DEFINITION: 'definition',
     EOF: 'eof',
+    CONTAINER_START: 'containerStart',
+    CONTAINER_END: 'containerEnd',
 });
 
 const InlineTokenType = Object.freeze({
@@ -30,6 +32,65 @@ const InlineTokenType = Object.freeze({
 
 const TAB_STOP = 4;
 const MAX_NESTING = 100;
+
+//! 自定义容器注册表
+const CONTAINERS = Object.create(null);
+
+function registerContainer(name, options) {
+    const containerName = String(name == null ? '' : name);
+
+    if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(containerName)) {
+        throw new Error('容器名称必须以字母开头, 仅含字母、数字、连字符: ' + JSON.stringify(name));
+    }
+
+    const opts = options || {};
+    const tag = opts.tag === 'details' ? 'details' : 'div';
+    const contentMode = opts.contentMode === 'raw' ? 'raw' : 'markdown';
+    const baseClass = opts.baseClass === undefined ? 'mdt-admonition' : String(opts.baseClass);
+    const className = opts.className === undefined
+        ? 'mdt-admonition-' + containerName.toLowerCase()
+        : String(opts.className);
+    const titleClass = opts.titleClass === undefined
+        ? 'mdt-admonition-title'
+        : String(opts.titleClass);
+    const titleTag = opts.titleTag === undefined
+        ? (tag === 'details' ? 'summary' : 'div')
+        : String(opts.titleTag);
+
+    if (!/^mdt-[a-z0-9-]+$/.test(baseClass) ||
+        !/^mdt-[a-z0-9-]+$/.test(className) ||
+        !/^mdt-[a-z0-9-]+$/.test(titleClass)) {
+        throw new Error('容器 class 必须以 mdt- 开头, 仅含小写字母、数字、连字符');
+    }
+
+    if (titleTag !== 'div' && titleTag !== 'summary') {
+        throw new Error('titleTag 只支持 div 或 summary');
+    }
+
+    CONTAINERS[containerName] = {
+        name: containerName,
+        title: opts.title === undefined ? '' : String(opts.title),
+        tag: tag,
+        titleTag: titleTag,
+        baseClass: baseClass,
+        className: className,
+        titleClass: titleClass,
+        collapsible: tag === 'details',
+        open: opts.open === true,
+        contentMode: contentMode,
+        render: typeof opts.render === 'function' ? opts.render : null,
+    };
+
+    return CONTAINERS[containerName];
+}
+
+function getContainer(name) {
+    return CONTAINERS[name] || null;
+}
+
+function getContainers() {
+    return Object.assign({}, CONTAINERS);
+}
 
 //! ----- 2. Util 静态工具类 -----
 const ASCII_PUNCT = /[\u0021-\u002F\u003A-\u0040\u005B-\u0060\u007B-\u007E]/;
@@ -1267,7 +1328,8 @@ class BlockLexer {
             this._isThematicBreak(viewLine) ||
             this._matchFence(viewLine) !== null ||
             this._matchQuoteStart(viewLine) !== null ||
-            this._isListInterrupt(viewLine);
+            this._isListInterrupt(viewLine) ||
+            this._isContainerStart(viewLine);
     }
 
     _stripClosingHashes(text) {
@@ -1466,6 +1528,98 @@ class BlockLexer {
 
             if (RE_BLANK.test(line)) {
                 i += 1;
+                continue;
+            }
+
+            //# 自定义容器
+            const containerInfo = this.depth < MAX_NESTING ? this._matchContainerStart(line) : null;
+            const containerConfig = containerInfo === null ? null : CONTAINERS[containerInfo.name];
+
+            if (containerInfo !== null && containerConfig !== undefined) {
+                const start = i;
+                const indent = this._indentOf(line);
+                const bodyIndices = [];
+                const stack = [containerInfo.fenceLength];
+                let codeFence = null;
+
+                i += 1;
+
+                while (i < lines.length) {
+                    const view = lines[i];
+
+                    if (codeFence !== null) {
+                        if (this._isFenceClose(view, codeFence)) codeFence = null;
+                        bodyIndices.push(i);
+                        i += 1;
+                        continue;
+                    }
+
+                    const fence = this._matchFence(view);
+                    if (fence !== null) {
+                        codeFence = fence;
+                        bodyIndices.push(i);
+                        i += 1;
+                        continue;
+                    }
+
+                    const closeLen = this._matchContainerEnd(view);
+                    if (closeLen > 0) {
+                        if (closeLen >= stack[stack.length - 1]) {
+                            stack.pop();
+                            if (stack.length === 0) {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        bodyIndices.push(i);
+                        i += 1;
+                        continue;
+                    }
+
+                    const nested = this._matchContainerStart(view);
+                    if (nested !== null && CONTAINERS[nested.name] !== undefined) {
+                        stack.push(nested.fenceLength);
+                    }
+
+                    bodyIndices.push(i);
+                    i += 1;
+                }
+
+                const bodyLines = [];
+                for (const idx of bodyIndices) {
+                    bodyLines.push(this._stripColumns(raw[idx], indent));
+                }
+                const bodyText = bodyLines.join('\n');
+
+                tokens.push({
+                    type: TokenType.CONTAINER_START,
+                    line: start + 1,
+                    endLine: start + 1,
+                    raw: '',
+                    name: containerInfo.name,
+                    title: containerInfo.title,
+                    contentMode: containerConfig.contentMode,
+                    content: containerConfig.contentMode === 'raw' ? bodyText : '',
+                });
+
+                if (containerConfig.contentMode === 'markdown') {
+                    const innerTokens = this._tokenizeInner(bodyText, this.depth + 1);
+
+                    for (const inner of innerTokens) {
+                        inner.line += start + 1;
+                        inner.endLine += start + 1;
+                    }
+
+                    tokens.push.apply(tokens, innerTokens);
+                }
+
+                tokens.push({
+                    type: TokenType.CONTAINER_END,
+                    line: i,
+                    endLine: i,
+                    raw: '',
+                });
+
                 continue;
             }
 
@@ -1821,6 +1975,33 @@ class BlockLexer {
 
         return tokens;
     }
+
+    //# 自定义容器
+    _matchContainerStart(viewLine) {
+        const m = /^ {0,3}(:{3,})[ \t]*([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+(.*))?$/.exec(viewLine);
+        if (m === null) return null;
+
+        return {
+            fenceLength: m[1].length,
+            name: m[2],
+            title: (m[3] || '').trim(),
+        };
+    }
+
+    _matchContainerEnd(viewLine) {
+        const m = /^ {0,3}(:{3,})[ \t]*$/.exec(viewLine);
+        return m === null ? 0 : m[1].length;
+    }
+
+    _isFenceClose(viewLine, fence) {
+        const re = new RegExp('^ {0,3}' + fence.marker + '{' + fence.length + ',}[ \\t]*$');
+        return re.test(viewLine);
+    }
+
+    _isContainerStart(viewLine) {
+        const info = this._matchContainerStart(viewLine);
+        return info !== null && CONTAINERS[info.name] !== undefined;
+    }
 }
 
 //! ----- 6. BlockParser 块级语法 (栈) -----
@@ -1886,6 +2067,37 @@ class BlockParser {
 
             if (token.type === TokenType.DEFINITION) {
                 this.next();
+                continue;
+            }
+
+            if (token.type === TokenType.CONTAINER_START) {
+                this.next();
+
+                const node = {
+                    type: 'container',
+                    name: token.name,
+                    title: token.title,
+                    contentMode: token.contentMode || 'markdown',
+                    content: token.contentMode === 'raw' ? (token.content || '') : '',
+                    children: [],
+                    line: token.line,
+                    endLine: token.endLine,
+                };
+
+                stack[stack.length - 1].children.push(node);
+                stack.push(node);
+                continue;
+            }
+
+            if (token.type === TokenType.CONTAINER_END) {
+                this.next();
+
+                if (stack.length <= 1) {
+                    throw new Error('多余的 containerEnd (第 ' + token.line + ' 行)');
+                }
+
+                const closed = stack.pop();
+                closed.endLine = token.endLine;
                 continue;
             }
 
@@ -2124,6 +2336,7 @@ const DEFAULT_OPTIONS = {
         tocList: 'mdt-toc-list',
         tocItem: 'mdt-toc-item',
         tocLink: 'mdt-toc-link',
+        containerRaw: 'mdt-container-raw',
     },
 };
 
@@ -2456,6 +2669,9 @@ class Renderer {
             case 'table':
                 return this.renderTable(node);
 
+            case 'container':
+                return this.renderContainer(node);
+
             default:
                 console.warn('MDT renderer: 未知块节点 "' + node.type + '"');
                 return '';
@@ -2504,6 +2720,59 @@ class Renderer {
         }
 
         return html + '</table>';
+    }
+
+    renderContainer(node) {
+        const cfg = getContainer(node.name);
+
+        if (cfg === null) {
+            console.warn('MDT renderer: 未知容器 "' + node.name + '"');
+            return '';
+        }
+
+        if (typeof cfg.render === 'function') {
+            return cfg.render(node, this);
+        }
+
+        const blockClasses = [cfg.baseClass, cfg.className];
+
+        if (cfg.contentMode === 'raw') {
+            const rawHtml = '<pre' + Renderer.classAttr([this.classes.containerRaw]) + '>' +
+                Renderer.escapeHtml(node.content || '') + '</pre>';
+            return this._renderContainerShell(cfg, node, rawHtml, blockClasses);
+        }
+
+        const body = [];
+        for (const child of node.children) {
+            const html = this.renderBlock(child);
+            if (html !== '') body.push(html);
+        }
+
+        return this._renderContainerShell(cfg, node, body.join('\n'), blockClasses);
+    }
+
+    _renderContainerShell(cfg, node, inner, blockClasses) {
+        const titleText = node.title !== '' ? node.title : cfg.title;
+        const titleHtml = titleText !== ''
+            ? '<' + cfg.titleTag + Renderer.classAttr([cfg.titleClass]) + '>' + Renderer.escapeHtml(titleText) + '</' + cfg.titleTag + '>'
+            : '';
+        const openAttr = cfg.tag === 'details' && cfg.open ? ' open' : '';
+
+        if (cfg.tag === 'details') {
+            return '<details' + Renderer.classAttr(blockClasses) + openAttr + '>\n' +
+                (titleHtml ? titleHtml + '\n' : '') + inner + '\n</details>';
+        }
+
+        const parts = [];
+
+        if (titleHtml) parts.push(titleHtml);
+        if (inner) parts.push(inner);
+
+        if (parts.length === 0) {
+            return '<div' + Renderer.classAttr(blockClasses) + '></div>';
+        }
+
+        return '<div' + Renderer.classAttr(blockClasses) + '>\n' + parts.join('\n') + '\n</div>';
     }
 }
 
@@ -2646,8 +2915,11 @@ function summarizeToken(token) {
     }
 }
 
+registerContainer('note', { title: '注意' });
+registerContainer('details', { title: '展开', tag: 'details' });
+
 Object.assign(globalThis.MDT, {
-    version: '1.1.0',
+    version: '1.2.0',
 
     TokenType: TokenType,
     InlineTokenType: InlineTokenType,
@@ -2670,6 +2942,9 @@ Object.assign(globalThis.MDT, {
     registerEntity: Util.registerEntity,
     registerEntities: Util.registerEntities,
     getEntities: Util.getEntities,
+    registerContainer: registerContainer,
+    getContainer: getContainer,
+    getContainers: getContainers,
     toc: toc,
     tocHTML: tocHTML,
 

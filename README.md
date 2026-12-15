@@ -28,6 +28,10 @@
   - [图片增强](#图片增强)
   - [实体扩展](#实体扩展)
   - [URL 编码](#url-编码)
+  - [自定义容器](#自定义容器)
+    - [渲染结果](#渲染结果)
+    - [注册自定义容器](#注册自定义容器)
+    - [raw 内容与组件占位](#raw-内容与组件占位)
   - [AST 结构](#ast-结构)
   - [安全规则](#安全规则)
   - [自定义样式](#自定义样式)
@@ -117,12 +121,15 @@ el.innerHTML = MDT.toHTML(markdown);
 
 | 成员 | 说明 | 返回值 |
 | :--- | :--- | :--- |
-| `MDT.version` | 版本号 | `'1.0.0'` |
+| `MDT.version` | 版本号 | `'1.1.0'` |
 | `MDT.toHTML(markdown, options)` | 解析并渲染 | HTML 字符串 |
 | `MDT.parse(markdown)` | 只解析 | document 节点 |
 | `MDT.render(ast, options)` | 渲染已有 AST | HTML 字符串 |
 | `MDT.parseInlines(text, refs)` | 单独解析行内文本 | 行内节点数组 |
 | `MDT.walk(node, visit)` | 深度优先遍历 AST（含表格单元格） | 无 |
+| `MDT.registerContainer(name, options)` | 注册自定义容器 | 容器配置 |
+| `MDT.getContainer(name)` | 获取某个容器配置 | 配置对象或 `null` |
+| `MDT.getContainers()` | 获取容器配置副本 | 对象 |
 | `MDT.registerEntity(name, value)` | 注册单个命名实体 | `Util` |
 | `MDT.registerEntities(map)` | 批量注册命名实体 | `Util` |
 | `MDT.getEntities()` | 获取当前实体表（副本） | 对象 |
@@ -241,6 +248,9 @@ MDT.walk(MDT.parse(source), function (node) {
 | 目录列表 | `mdt-toc-list` |
 | 目录项 | `mdt-toc-item` |
 | 目录链接 | `mdt-toc-link` |
+| 容器（默认） | `mdt-admonition` + `mdt-admonition-<name>` |
+| 容器标题 | `mdt-admonition-title` |
+| raw 容器内容 | `mdt-container-raw` |
 
 ## 标题锚点
 
@@ -405,6 +415,137 @@ MDT.toHTML('[x](/a?b=1&c=2)', { wrapDocument: false });
 - `MDT.Renderer.sanitizeUrl(url)`：协议检查 + 编码，返回 `string | null`；
 - `MDT.Renderer.encodeUrl(url)`：只做 percent-encode。
 
+## 自定义容器
+
+容器是一个可以放入普通 Markdown 块的包裹块，使用 `:::` 开头和结尾：
+
+```md
+::: note 注意
+容器内容支持 **Markdown**。
+
+- 列表项
+- 第二个列表项
+:::
+```
+
+不写标题时使用容器的默认标题；也可以写 `::: note 自定义标题`。
+
+默认只内置两个容器：
+
+| 名称 | 默认标题 | 说明 |
+| :--- | :--- | :--- |
+| `note` | 注意 | 输出 `<div class="mdt-admonition mdt-admonition-note">` |
+| `details` | 展开 | 输出 `<details>` + `<summary>` |
+
+```md
+::: details 展开
+折叠内容
+:::
+```
+
+容器支持嵌套，结束标记按冒号长度匹配；例如外层用 `::::`、内层用 `:::`：
+
+```md
+:::: note 外层
+::: details 内层
+嵌套内容
+:::
+::::
+```
+
+### 渲染结果
+
+`note`：
+
+```html
+<div class="mdt-admonition mdt-admonition-note">
+<div class="mdt-admonition-title">注意</div>
+<p class="mdt-p">容器内容支持 <strong class="mdt-strong">Markdown</strong>。</p>
+</div>
+```
+
+`details`：
+
+```html
+<details class="mdt-admonition mdt-admonition-details">
+<summary class="mdt-admonition-title">展开</summary>
+<p class="mdt-p">折叠内容</p>
+</details>
+```
+
+### 注册自定义容器
+
+```js
+MDT.registerContainer('tip', {
+    title: '提示',
+});
+
+MDT.toHTML('::: tip 小提示\n内容\n:::', { wrapDocument: false });
+// <div class="mdt-admonition mdt-admonition-tip">
+// <div class="mdt-admonition-title">小提示</div>
+// <p class="mdt-p">内容</p>
+// </div>
+```
+
+配置字段：
+
+| 字段 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `title` | `''` | 未写标题时使用的默认标题 |
+| `tag` | `'div'` | 外层标签：`div` 或 `details` |
+| `contentMode` | `'markdown'` | `markdown` 正常解析；`raw` 保留原文 |
+| `baseClass` | `'mdt-admonition'` | 外层基础 class |
+| `className` | `'mdt-admonition-' + name` | 外层容器 class |
+| `titleTag` | `div`；`details` 时为 `summary` | 标题标签 |
+| `titleClass` | `'mdt-admonition-title'` | 标题 class |
+| `open` | `false` | `details` 是否默认展开 |
+| `render` | `null` | 自定义渲染函数 `(node, renderer) => string` |
+
+约束：
+
+- 容器名必须字母开头，只含字母、数字和连字符；
+- class 必须以 `mdt-` 开头，只含小写字母、数字和连字符；
+- `titleTag` 只支持 `div` 和 `summary`；
+- 未注册的容器名称会按普通段落处理；
+- 标题是纯文本，输出时会转义。
+
+### raw 内容与组件占位
+
+`contentMode: 'raw'` 不解析容器内部 Markdown，原文保存在节点 `content` 中，适合交给外部组件处理。默认渲染为：
+
+```html
+<pre class="mdt-container-raw">原始内容</pre>
+```
+
+也可以提供 `render` 回调生成组件占位：
+
+```js
+MDT.registerContainer('vue', {
+    contentMode: 'raw',
+    render: function (node) {
+        return '<div class="mdt-vue" data-mdt-component="' +
+            MDT.Renderer.escapeHtml(node.title) +
+            '" data-mdt-props="' +
+            MDT.Renderer.escapeHtml(node.content) +
+            '"></div>';
+    },
+});
+```
+
+```md
+::: vue Counter
+count: 1
+:::
+```
+
+输出：
+
+```html
+<div class="mdt-vue" data-mdt-component="Counter" data-mdt-props="count: 1"></div>
+```
+
+Vue / React 组件由宿主页面在挂载 HTML 后查找这些占位节点再执行；`mdt.js` 本身不执行组件。注意 `render` 回调属于可信代码，返回的 HTML 不经过二次转义，回调内需要自行对属性值调用 `MDT.Renderer.escapeHtml()`。
+
 ## AST 结构
 
 块节点：
@@ -420,6 +561,7 @@ MDT.toHTML('[x](/a?b=1&c=2)', { wrapDocument: false });
 | `list` | `ordered`、`start`、`tight`、`children` |
 | `listItem` | `children`、`task`、`checked` |
 | `table` | `align`、`header`、`rows` |
+| `container` | `name`、`title`、`contentMode`、`content`、`children` |
 
 行内节点：`text`、`code`、`softbreak`、`hardbreak`、`emphasis`、`strong`、`delete`、`link`、`image`。
 
@@ -571,8 +713,10 @@ el.innerHTML = MDT.toHTML(source);
 - 列表松紧判定、嵌套边界为近似实现
 - 自定义 `headingId` 不保证唯一，重复时由调用方负责
 - 表格体行可以不含竖线（按 GFM 规则，普通文本行也可进入表格）
-- 没有脚注、自定义容器、代码高亮、数学公式
+- 自定义容器必须先用 `registerContainer()` 注册，默认只内置 `note` 和 `details`
+- 容器的 `render` 回调返回 HTML 不经过二次转义，应由可信代码生成
+- 没有脚注、代码高亮、数学公式
 
 ## 版本
 
-- `MDT.version`：`'1.1.0'`
+- `MDT.version`：`'1.2.0'`
